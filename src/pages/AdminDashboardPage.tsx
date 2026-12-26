@@ -49,6 +49,7 @@ export function AdminDashboardPage() {
   const [maxFavorites, setMaxFavorites] = useState("");
   const [allowDownload, setAllowDownload] = useState(true);
   const [includeSubfolders, setIncludeSubfolders] = useState(false);
+  const [autoSync, setAutoSync] = useState(true);
   const [createError, setCreateError] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
@@ -96,12 +97,19 @@ export function AdminDashboardPage() {
             pinCode: pinCode.trim(),
             allowDownload,
             includeSubfolders,
+            autoSync,
             maxFavorites: maxFavorites ? parseInt(maxFavorites, 10) || null : null,
           }),
         }
       );
       setCreateOpen(false);
-      showToast(`Đã nhập thành công ${res.photoCount} ảnh từ Google Drive!`);
+      if (res.photoCount === 0) {
+        showToast(
+          "Đã tạo album (hiện 0 ảnh). Bạn có thể gửi link cho khách ngay — ảnh up lên Drive sẽ tự cập nhật!"
+        );
+      } else {
+        showToast(`Đã nhập thành công ${res.photoCount} ảnh từ Google Drive!`);
+      }
       navigate(`/admin/albums/${res.album.id}`);
     } catch (err) {
       setCreateError(
@@ -456,7 +464,8 @@ export function AdminDashboardPage() {
                 <strong>Lưu ý trên Google Drive:</strong> Chuột phải vào thư mục ảnh →{" "}
                 <em>Chia sẻ</em> → Quyền truy cập chung chọn{" "}
                 <strong>&ldquo;Bất kỳ ai có đường liên kết&rdquo; (Người xem)</strong> → Sao chép đường
-                liên kết và dán vào ô bên dưới.
+                liên kết và dán vào ô bên dưới. Có thể tạo và gửi link cho khách ngay cả khi thư mục
+                chưa có ảnh — ảnh tải lên sau sẽ tự động đồng bộ!
               </div>
 
               <div>
@@ -570,6 +579,18 @@ export function AdminDashboardPage() {
                     className="w-4 h-4 rounded accent-zinc-900"
                   />
                   <span>Quét cả ảnh trong thư mục con (tạo tab lọc theo tên folder con)</span>
+                </label>
+                <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoSync}
+                    onChange={(e) => setAutoSync(e.target.checked)}
+                    className="w-4 h-4 rounded accent-zinc-900"
+                  />
+                  <span>
+                    <strong>Tự động cập nhật</strong> khi thêm/xóa ảnh trên Google Drive (khách thấy
+                    ngay)
+                  </span>
                 </label>
               </div>
 

@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { adminRoutes } from "./routes/admin";
 import { galleryRoutes } from "./routes/gallery";
+import { syncActiveAlbumsCron } from "./lib/sync";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -28,4 +29,7 @@ app.notFound((c) => {
 
 export default {
   fetch: app.fetch,
+  scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(syncActiveAlbumsCron(env, controller.cron));
+  },
 } satisfies ExportedHandler<Env>;

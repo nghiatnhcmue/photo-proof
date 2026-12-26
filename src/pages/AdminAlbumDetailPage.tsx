@@ -70,6 +70,8 @@ export function AdminAlbumDetailPage() {
   const [formIsLocked, setFormIsLocked] = useState(false);
   const [formStatus, setFormStatus] = useState<AlbumStatus>("open");
   const [formIncludeSubfolders, setFormIncludeSubfolders] = useState(false);
+  const [formAutoSync, setFormAutoSync] = useState(true);
+  const [formDriveUrl, setFormDriveUrl] = useState("");
 
   const applyAlbumToForm = useCallback((alb: AdminAlbum) => {
     setFormTitle(alb.title);
@@ -82,6 +84,8 @@ export function AdminAlbumDetailPage() {
     setFormIsLocked(Boolean(alb.is_locked));
     setFormStatus(alb.status);
     setFormIncludeSubfolders(Boolean(alb.include_subfolders));
+    setFormAutoSync(Boolean(alb.auto_sync));
+    setFormDriveUrl(alb.drive_folder_url || "");
   }, []);
 
   const loadDetail = useCallback(async () => {
@@ -240,6 +244,8 @@ export function AdminAlbumDetailPage() {
           is_locked: formIsLocked,
           status: formStatus,
           include_subfolders: formIncludeSubfolders,
+          auto_sync: formAutoSync,
+          drive_folder_url: album.drive_folder_id !== "DEMO_FOLDER" ? formDriveUrl.trim() : undefined,
         }),
       });
       setAlbum(res.album);
@@ -375,6 +381,11 @@ export function AdminAlbumDetailPage() {
               {album.pin_code && (
                 <span className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1.5 rounded-lg bg-amber-50 text-amber-800 border border-amber-200">
                   <Lock className="w-3 h-3" /> PIN: {album.pin_code}
+                </span>
+              )}
+              {!isDemo && Boolean(album.auto_sync) && (
+                <span className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  <RefreshCw className="w-3 h-3" /> Auto-sync bật
                 </span>
               )}
               <button
@@ -781,6 +792,24 @@ export function AdminAlbumDetailPage() {
                 </select>
               </div>
 
+              {!isDemo && (
+                <div>
+                  <label className="block text-xs font-medium text-stone-700 mb-1.5">
+                    Link thư mục Google Drive
+                  </label>
+                  <input
+                    type="text"
+                    value={formDriveUrl}
+                    onChange={(e) => setFormDriveUrl(e.target.value)}
+                    placeholder="https://drive.google.com/drive/folders/..."
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 focus:border-zinc-900 focus:outline-none text-sm"
+                  />
+                  <p className="text-[11px] text-stone-400 mt-1">
+                    Nếu đổi sang folder khác, bấm Lưu thay đổi rồi bấm Đồng bộ Drive.
+                  </p>
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-medium text-stone-700 mb-1.5">
                   Lời giới thiệu / hướng dẫn
@@ -813,15 +842,29 @@ export function AdminAlbumDetailPage() {
                   <span>Khóa chọn ảnh (ngăn khách thả/bỏ tim hoặc sửa ghi chú)</span>
                 </label>
                 {!isDemo && (
-                  <label className="flex items-center gap-2.5 text-sm cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={formIncludeSubfolders}
-                      onChange={(e) => setFormIncludeSubfolders(e.target.checked)}
-                      className="w-4 h-4 rounded accent-zinc-900"
-                    />
-                    <span>Quét cả thư mục con khi đồng bộ lại Drive</span>
-                  </label>
+                  <>
+                    <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formIncludeSubfolders}
+                        onChange={(e) => setFormIncludeSubfolders(e.target.checked)}
+                        className="w-4 h-4 rounded accent-zinc-900"
+                      />
+                      <span>Quét cả thư mục con khi đồng bộ lại Drive</span>
+                    </label>
+                    <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formAutoSync}
+                        onChange={(e) => setFormAutoSync(e.target.checked)}
+                        className="w-4 h-4 rounded accent-zinc-900"
+                      />
+                      <span>
+                        Tự động đồng bộ ảnh mới từ Google Drive (cron 10 phút + tự kiểm tra khi
+                        khách mở link)
+                      </span>
+                    </label>
+                  </>
                 )}
               </div>
 

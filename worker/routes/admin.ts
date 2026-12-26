@@ -28,6 +28,7 @@ import {
   fetchDriveFolderMeta,
 } from "../lib/gdrive";
 import { DEMO_PHOTOS } from "../lib/demo";
+import { batchRun, syncAlbumFromDrive } from "../lib/sync";
 
 export const ADMIN_COOKIE_NAME = "pp_admin";
 const ADMIN_SESSION_TTL = 60 * 60 * 24 * 7; // 7 days
@@ -42,6 +43,7 @@ interface AlbumRow {
   drive_folder_id: string;
   drive_folder_url: string;
   include_subfolders: number;
+  auto_sync: number;
   cover_photo_id: string | null;
   pin_code: string;
   allow_download: number;
@@ -106,13 +108,6 @@ function stripExtension(filename: string): string {
   const lastDot = filename.lastIndexOf(".");
   if (lastDot <= 0) return filename;
   return filename.slice(0, lastDot);
-}
-
-async function batchRun(db: D1Database, statements: D1PreparedStatement[]): Promise<void> {
-  const chunkSize = 80;
-  for (let i = 0; i < statements.length; i += chunkSize) {
-    await db.batch(statements.slice(i, i + chunkSize));
-  }
 }
 
 export const adminRoutes = new Hono<{ Bindings: Env }>();
@@ -279,6 +274,7 @@ adminRoutes.post("/albums", async (c) => {
     shootDate?: string;
     description?: string;
     includeSubfolders?: boolean;
+    autoSync?: boolean;
     pinCode?: string;
     allowDownload?: boolean;
     maxFavorites?: number | null;
@@ -298,6 +294,7 @@ adminRoutes.post("/albums", async (c) => {
       ? Math.floor(body.maxFavorites)
       : null;
   const includeSubfolders = body.includeSubfolders ? 1 : 0;
+  const autoSync = body.autoSync === false ? 0 : mode === "gdrive" ? 1 : 0;
 
   if (mode === "demo") {
     const title = body.title?.trim() || "Album Mẫu — Minh & Trang Wedding";
@@ -314,9 +311,9 @@ adminRoutes.post("/albums", async (c) => {
       c.env.DB.prepare(
         `INSERT INTO albums (
           id, slug, title, client_name, shoot_date, description,
-          drive_folder_id, drive_folder_url, include_subfolders, cover_photo_id,
+          drive_folder_id, drive_folder_url, include_subfolders, auto_sync, cover_photo_id,
           pin_code, allow_download, max_favorites, status, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', datetime('now'))`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', datetime('now'))`
       ).bind(
         albumId,
         slug,
@@ -327,6 +324,7 @@ adminRoutes.post("/albums", async (c) => {
         "DEMO_FOLDER",
         "",
         1,
+        0,
         firstPhotoId,
         pinCode,
         allowDownload,
@@ -380,15 +378,6 @@ adminRoutes.post("/albums", async (c) => {
   try {
     const meta = await fetchDriveFolderMeta(folderId, apiKey);
     const images = await fetchDriveFolderImages(folderId, apiKey, Boolean(includeSubfolders));
-    if (images.length === 0) {
-      return c.json(
-        {
-          error:
-            "Không tìm thấy file ảnh nào trong thư mục Google Drive này. Nếu ảnh nằm trong thư mục con, hãy bật tùy chọn 'Quét cả thư mục con'.",
-        },
-        400
-      );
-    }
 
     const title = body.title?.trim() || meta.name || "Album mới";
     const clientName = body.clientName?.trim() || "";
@@ -396,16 +385,16 @@ adminRoutes.post("/albums", async (c) => {
     const description = body.description?.trim() || "";
     const baseSlug = slugifyVietnamese(title) || "album";
     const slug = `${baseSlug}-${randomHex(2)}`;
-    const firstPhotoId = crypto.randomUUID();
+    const firstPhotoId = images.length > 0 ? crypto.randomUUID() : null;
     const normalizedUrl = `https://drive.google.com/drive/folders/${folderId}`;
 
     const stmts: D1PreparedStatement[] = [
       c.env.DB.prepare(
         `INSERT INTO albums (
           id, slug, title, client_name, shoot_date, description,
-          drive_folder_id, drive_folder_url, include_subfolders, cover_photo_id,
+          drive_folder_id, drive_folder_url, include_subfolders, auto_sync, cover_photo_id,
           pin_code, allow_download, max_favorites, status, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', datetime('now'))`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', datetime('now'))`
       ).bind(
         albumId,
         slug,
@@ -416,6 +405,7 @@ adminRoutes.post("/albums", async (c) => {
         folderId,
         normalizedUrl,
         includeSubfolders,
+        autoSync,
         firstPhotoId,
         pinCode,
         allowDownload,
@@ -424,7 +414,7 @@ adminRoutes.post("/albums", async (c) => {
     ];
 
     images.forEach((img, idx) => {
-      const pid = idx === 0 ? firstPhotoId : crypto.randomUUID();
+      const pid = idx === 0 && firstPhotoId ? firstPhotoId : crypto.randomUUID();
       stmts.push(
         c.env.DB.prepare(
           `INSERT INTO photos (
@@ -513,6 +503,8 @@ adminRoutes.patch("/albums/:id", async (c) => {
     status?: string;
     cover_photo_id?: string | null;
     include_subfolders?: boolean | number;
+    auto_sync?: boolean | number;
+    drive_folder_url?: string;
   };
   try {
     body = await c.req.json();
@@ -541,6 +533,29 @@ adminRoutes.patch("/albums/:id", async (c) => {
         ? 1
         : 0
       : existing.include_subfolders;
+  const nextAutoSync =
+    body.auto_sync !== undefined ? (body.auto_sync ? 1 : 0) : existing.auto_sync;
+
+  let nextDriveFolderId = existing.drive_folder_id;
+  let nextDriveFolderUrl = existing.drive_folder_url;
+  if (
+    typeof body.drive_folder_url === "string" &&
+    existing.drive_folder_id !== "DEMO_FOLDER" &&
+    body.drive_folder_url.trim() !== existing.drive_folder_url
+  ) {
+    const newFolderId = extractDriveFolderId(body.drive_folder_url);
+    if (!newFolderId) {
+      return c.json(
+        {
+          error:
+            "Link thư mục Google Drive mới không hợp lệ. Vui lòng dán link dạng https://drive.google.com/drive/folders/...",
+        },
+        400
+      );
+    }
+    nextDriveFolderId = newFolderId;
+    nextDriveFolderUrl = `https://drive.google.com/drive/folders/${newFolderId}`;
+  }
   const nextMaxFavorites =
     body.max_favorites !== undefined
       ? body.max_favorites && body.max_favorites > 0
@@ -572,7 +587,8 @@ adminRoutes.patch("/albums/:id", async (c) => {
     `UPDATE albums SET
        title = ?, client_name = ?, shoot_date = ?, description = ?,
        pin_code = ?, allow_download = ?, max_favorites = ?, is_locked = ?,
-       status = ?, cover_photo_id = ?, include_subfolders = ?, updated_at = datetime('now')
+       status = ?, cover_photo_id = ?, include_subfolders = ?, auto_sync = ?,
+       drive_folder_id = ?, drive_folder_url = ?, updated_at = datetime('now')
      WHERE id = ?`
   )
     .bind(
@@ -587,6 +603,9 @@ adminRoutes.patch("/albums/:id", async (c) => {
       nextStatus,
       nextCoverPhotoId,
       nextIncludeSubfolders,
+      nextAutoSync,
+      nextDriveFolderId,
+      nextDriveFolderUrl,
       id
     )
     .run();
@@ -599,9 +618,9 @@ adminRoutes.patch("/albums/:id", async (c) => {
 
 adminRoutes.post("/albums/:id/sync", async (c) => {
   const id = c.req.param("id");
-  const album = await c.env.DB.prepare("SELECT * FROM albums WHERE id = ?")
+  const album = await c.env.DB.prepare("SELECT id, drive_folder_id FROM albums WHERE id = ?")
     .bind(id)
-    .first<AlbumRow>();
+    .first<{ id: string; drive_folder_id: string }>();
   if (!album) {
     return c.json({ error: "Không tìm thấy album." }, 404);
   }
@@ -609,105 +628,20 @@ adminRoutes.post("/albums/:id/sync", async (c) => {
     return c.json({ error: "Album mẫu (Demo) không cần đồng bộ Google Drive." }, 400);
   }
 
-  const { key: apiKey } = await resolveGoogleApiKey(c.env, c.env.DB);
-  if (!apiKey) {
-    return c.json(
-      { error: "Chưa cấu hình Google API Key. Vui lòng vào Cài đặt để thêm key." },
-      400
-    );
-  }
-
   try {
-    const remoteImages = await fetchDriveFolderImages(
-      album.drive_folder_id,
-      apiKey,
-      Boolean(album.include_subfolders)
-    );
-    const { results: existingPhotos } = await c.env.DB.prepare(
-      "SELECT id, drive_file_id FROM photos WHERE album_id = ?"
-    )
-      .bind(id)
-      .all<{ id: string; drive_file_id: string }>();
-
-    const existingMap = new Map(existingPhotos.map((p) => [p.drive_file_id, p.id]));
-    const remoteIds = new Set(remoteImages.map((img) => img.id));
-
-    const stmts: D1PreparedStatement[] = [];
-    let added = 0;
-    let updated = 0;
-    let removed = 0;
-
-    remoteImages.forEach((img, idx) => {
-      if (existingMap.has(img.id)) {
-        updated++;
-      } else {
-        added++;
-      }
-      // Preserve is_favorite, favorited_at, retouch_note, note_updated_at on conflict
-      stmts.push(
-        c.env.DB.prepare(
-          `INSERT INTO photos (
-            id, album_id, drive_file_id, source_type, name, subfolder,
-            mime_type, size_bytes, width, height, taken_at, sort_order
-          ) VALUES (?, ?, ?, 'gdrive', ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(album_id, drive_file_id) DO UPDATE SET
-            name = excluded.name,
-            subfolder = excluded.subfolder,
-            mime_type = excluded.mime_type,
-            size_bytes = excluded.size_bytes,
-            width = excluded.width,
-            height = excluded.height,
-            taken_at = excluded.taken_at,
-            sort_order = excluded.sort_order`
-        ).bind(
-          crypto.randomUUID(),
-          id,
-          img.id,
-          img.name,
-          img.subfolder,
-          img.mimeType,
-          img.sizeBytes,
-          img.width,
-          img.height,
-          img.takenAt,
-          idx
-        )
+    const res = await syncAlbumFromDrive(c.env, id);
+    if (!res.synced && res.skippedReason === "no_api_key") {
+      return c.json(
+        { error: "Chưa cấu hình Google API Key. Vui lòng vào Cài đặt để thêm key." },
+        400
       );
+    }
+    return c.json({
+      added: res.added,
+      updated: res.updated,
+      removed: res.removed,
+      total: res.total,
     });
-
-    for (const old of existingPhotos) {
-      if (!remoteIds.has(old.drive_file_id)) {
-        removed++;
-        stmts.push(c.env.DB.prepare("DELETE FROM photos WHERE id = ?").bind(old.id));
-      }
-    }
-
-    await batchRun(c.env.DB, stmts);
-
-    // Ensure cover_photo_id still points to a valid photo
-    let nextCoverId = album.cover_photo_id;
-    if (nextCoverId) {
-      const check = await c.env.DB.prepare("SELECT id FROM photos WHERE id = ? AND album_id = ?")
-        .bind(nextCoverId, id)
-        .first<{ id: string }>();
-      if (!check) nextCoverId = null;
-    }
-    if (!nextCoverId) {
-      const first = await c.env.DB.prepare(
-        "SELECT id FROM photos WHERE album_id = ? ORDER BY sort_order ASC LIMIT 1"
-      )
-        .bind(id)
-        .first<{ id: string }>();
-      nextCoverId = first?.id ?? null;
-    }
-
-    await c.env.DB.prepare(
-      "UPDATE albums SET cover_photo_id = ?, last_synced_at = datetime('now'), updated_at = datetime('now') WHERE id = ?"
-    )
-      .bind(nextCoverId, id)
-      .run();
-
-    return c.json({ added, updated, removed, total: remoteImages.length });
   } catch (err) {
     if (err instanceof DriveError) {
       return c.json({ error: err.message }, err.status as 400 | 403 | 404 | 429 | 502);

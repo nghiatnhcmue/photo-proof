@@ -8,6 +8,7 @@ import {
 } from "../lib/crypto";
 import { buildContentDisposition, streamDriveImage } from "../lib/gdrive";
 import { getSessionSecret, getStudioInfo, resolveGoogleApiKey } from "../lib/settings";
+import { maybeAutoSyncAlbum } from "../lib/sync";
 import { isAdminAuthenticated } from "./admin";
 
 const PIN_SESSION_TTL = 60 * 60 * 24 * 30; // 30 days
@@ -29,6 +30,8 @@ interface AlbumRow {
   submitted_at: string | null;
   submitted_by: string;
   client_message: string;
+  auto_sync: number;
+  last_synced_at: string | null;
 }
 
 interface PhotoRow {
@@ -134,10 +137,33 @@ galleryRoutes.get("/:slug", async (c) => {
     });
   }
 
+  const refresh = c.req.query("refresh") === "1";
+  const minIntervalMs = refresh ? 15_000 : 45_000;
+  const syncResult = await maybeAutoSyncAlbum(c.env, album, {
+    minIntervalMs,
+    timeoutMs: 6000,
+  });
+
+  let activeAlbum = album;
+  let activeCoverPhoto = coverPhoto;
+  if (syncResult.synced) {
+    const refreshed = await c.env.DB.prepare("SELECT * FROM albums WHERE id = ?")
+      .bind(album.id)
+      .first<AlbumRow>();
+    if (refreshed) {
+      activeAlbum = refreshed;
+      activeCoverPhoto = refreshed.cover_photo_id
+        ? await c.env.DB.prepare("SELECT * FROM photos WHERE id = ? AND album_id = ?")
+            .bind(refreshed.cover_photo_id, refreshed.id)
+            .first<PhotoRow>()
+        : null;
+    }
+  }
+
   const { results: photos } = await c.env.DB.prepare(
     "SELECT * FROM photos WHERE album_id = ? ORDER BY sort_order ASC, name ASC"
   )
-    .bind(album.id)
+    .bind(activeAlbum.id)
     .all<PhotoRow>();
 
   const subfolderSet = new Set<string>();
@@ -145,25 +171,28 @@ galleryRoutes.get("/:slug", async (c) => {
     if (p.subfolder) subfolderSet.add(p.subfolder);
   }
 
-  const resolvedCover = coverPhoto || photos[0] || null;
+  const resolvedCover = activeCoverPhoto || photos[0] || null;
 
   return c.json({
     requiresPin: false,
     studio,
     album: {
-      slug: album.slug,
-      title: album.title,
-      client_name: album.client_name,
-      shoot_date: album.shoot_date,
-      description: album.description,
-      allow_download: Boolean(album.allow_download),
-      max_favorites: album.max_favorites,
-      is_locked: Boolean(album.is_locked),
-      status: album.status,
-      submitted_at: album.submitted_at,
-      submitted_by: album.submitted_by,
-      client_message: album.client_message,
-      has_pin: Boolean(album.pin_code),
+      slug: activeAlbum.slug,
+      title: activeAlbum.title,
+      client_name: activeAlbum.client_name,
+      shoot_date: activeAlbum.shoot_date,
+      description: activeAlbum.description,
+      allow_download: Boolean(activeAlbum.allow_download),
+      max_favorites: activeAlbum.max_favorites,
+      is_locked: Boolean(activeAlbum.is_locked),
+      status: activeAlbum.status,
+      submitted_at: activeAlbum.submitted_at,
+      submitted_by: activeAlbum.submitted_by,
+      client_message: activeAlbum.client_message,
+      has_pin: Boolean(activeAlbum.pin_code),
+      auto_sync: Boolean(activeAlbum.auto_sync),
+      last_synced_at: activeAlbum.last_synced_at,
+      is_demo: activeAlbum.drive_folder_id === "DEMO_FOLDER",
       cover_photo: resolvedCover
         ? {
             id: resolvedCover.id,
@@ -175,6 +204,7 @@ galleryRoutes.get("/:slug", async (c) => {
     },
     photos: photos.map(serializePublicPhoto),
     subfolders: Array.from(subfolderSet),
+    sync: syncResult.synced ? { added: syncResult.added, removed: syncResult.removed } : null,
   });
 });
 

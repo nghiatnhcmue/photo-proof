@@ -55,6 +55,7 @@ export interface AdminAlbumSummary {
   drive_folder_id: string;
   drive_folder_url: string;
   include_subfolders: number;
+  auto_sync: number;
   cover_photo_id: string | null;
   pin_code: string;
   allow_download: number;
@@ -86,6 +87,7 @@ export interface AdminAlbum {
   drive_folder_id: string;
   drive_folder_url: string;
   include_subfolders: number;
+  auto_sync: number;
   cover_photo_id: string | null;
   pin_code: string;
   allow_download: number;
@@ -139,10 +141,14 @@ export interface PublicGalleryOpenResponse {
     submitted_by: string;
     client_message: string;
     has_pin: boolean;
+    auto_sync: boolean;
+    last_synced_at: string | null;
+    is_demo?: boolean;
     cover_photo: CoverPhotoSummary | null;
   };
   photos: PhotoItem[];
   subfolders: string[];
+  sync?: { added: number; removed: number } | null;
 }
 
 export type PublicGalleryResponse = PublicGalleryLockedResponse | PublicGalleryOpenResponse;

@@ -9,6 +9,7 @@ import {
   Lock,
   MessageSquare,
   Moon,
+  RefreshCw,
   Search,
   Send,
   Sun,
@@ -59,6 +60,9 @@ export function GalleryPage() {
   const [clientNameDraft, setClientNameDraft] = useState("");
   const [clientMsgDraft, setClientMsgDraft] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const lastPollAtRef = useRef<number>(Date.now());
+  const photoCountRef = useRef<number>(0);
 
   const loadGallery = useCallback(async () => {
     setLoading(true);
@@ -69,7 +73,9 @@ export function GalleryPage() {
         `/api/gallery/${encodeURIComponent(slug)}${qs}`
       );
       setData(res);
+      lastPollAtRef.current = Date.now();
       if (!res.requiresPin) {
+        photoCountRef.current = res.photos.length;
         setClientNameDraft(res.album.submitted_by || res.album.client_name || "");
         setClientMsgDraft(res.album.client_message || "");
       }
@@ -79,6 +85,39 @@ export function GalleryPage() {
       setLoading(false);
     }
   }, [slug, asClient]);
+
+  const silentRefresh = useCallback(
+    async (manual = false) => {
+      if (manual) setRefreshing(true);
+      try {
+        const params = new URLSearchParams();
+        if (asClient) params.set("asClient", "1");
+        if (manual) params.set("refresh", "1");
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        const res = await apiJson<PublicGalleryResponse>(
+          `/api/gallery/${encodeURIComponent(slug)}${qs}`
+        );
+        lastPollAtRef.current = Date.now();
+        if (res.requiresPin) return;
+        const prevCount = photoCountRef.current;
+        const added = res.sync?.added ?? Math.max(0, res.photos.length - prevCount);
+        photoCountRef.current = res.photos.length;
+        setData(res);
+        if (added > 0) {
+          showToast(`Vừa cập nhật thêm +${added} ảnh mới!`);
+        } else if (manual) {
+          showToast("Album đã là mới nhất.", "info");
+        }
+      } catch {
+        if (manual) {
+          showToast("Không thể kiểm tra ảnh mới lúc này.", "error");
+        }
+      } finally {
+        if (manual) setRefreshing(false);
+      }
+    },
+    [slug, asClient, showToast]
+  );
 
   useEffect(() => {
     void loadGallery();
@@ -104,6 +143,29 @@ export function GalleryPage() {
 
   const openData = data && !data.requiresPin ? (data as PublicGalleryOpenResponse) : null;
   const photos = openData?.photos ?? [];
+
+  // Silent background auto-sync polling every 60s when tab is visible
+  const shouldPoll = Boolean(
+    openData && openData.album.auto_sync && !openData.album.is_demo && openData.album.status !== "done"
+  );
+  useEffect(() => {
+    if (!shouldPoll) return;
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void silentRefresh(false);
+      }
+    }, 60_000);
+    const onVis = () => {
+      if (document.visibilityState === "visible" && Date.now() - lastPollAtRef.current > 45_000) {
+        void silentRefresh(false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [shouldPoll, silentRefresh]);
 
   const favoriteCount = useMemo(
     () => photos.filter((p) => p.is_favorite === 1).length,
@@ -568,6 +630,23 @@ export function GalleryPage() {
               />
             </div>
 
+            {album.auto_sync && !album.is_demo && (
+              <button
+                type="button"
+                onClick={() => void silentRefresh(true)}
+                disabled={refreshing}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border transition ${
+                  dark
+                    ? "border-white/15 hover:bg-white/10 text-emerald-300"
+                    : "border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100 text-emerald-800"
+                } disabled:opacity-60`}
+                title="Tự động cập nhật ảnh mới từ Google Drive (bấm để kiểm tra ngay)"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
+                <span className="hidden sm:inline">Cập nhật</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setDark((d) => !d)}
@@ -704,7 +783,39 @@ export function GalleryPage() {
 
       {/* Photo Grid */}
       <main className="max-w-[1440px] mx-auto px-3 sm:px-6 py-6 sm:py-8">
-        {filteredPhotos.length === 0 ? (
+        {photos.length === 0 ? (
+          <div className="py-24 text-center max-w-md mx-auto">
+            <div
+              className={`w-14 h-14 rounded-2xl mx-auto mb-4 flex items-center justify-center ${
+                dark ? "bg-white/10 text-emerald-300" : "bg-stone-100 text-emerald-700"
+              }`}
+            >
+              <RefreshCw className={`w-6 h-6 ${refreshing ? "animate-spin" : ""}`} />
+            </div>
+            <h2 className="font-display text-3xl font-semibold">
+              Đang chờ ảnh từ nhiếp ảnh gia
+            </h2>
+            <p className={`text-sm mt-2 leading-relaxed ${dark ? "text-zinc-400" : "text-stone-500"}`}>
+              Nhiếp ảnh gia đang tải ảnh lên Google Drive. Trang sẽ{" "}
+              <strong>tự động cập nhật ngay khi có ảnh mới</strong>, bạn không cần xin link khác.
+            </p>
+            {album.auto_sync && !album.is_demo && (
+              <button
+                type="button"
+                onClick={() => void silentRefresh(true)}
+                disabled={refreshing}
+                className={`mt-5 inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-xs font-medium transition ${
+                  dark
+                    ? "bg-white text-zinc-950 hover:bg-zinc-200"
+                    : "bg-zinc-900 text-white hover:bg-zinc-800"
+                } disabled:opacity-60`}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
+                {refreshing ? "Đang kiểm tra..." : "Kiểm tra ảnh mới ngay"}
+              </button>
+            )}
+          </div>
+        ) : filteredPhotos.length === 0 ? (
           <div className="py-24 text-center">
             <p className={`text-sm ${dark ? "text-zinc-400" : "text-stone-500"}`}>
               Không có ảnh nào khớp với bộ lọc hiện tại.

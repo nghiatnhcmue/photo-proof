@@ -142,7 +142,8 @@ export async function fetchDriveFolderMeta(
 async function listImagesInSingleFolder(
   folderId: string,
   apiKey: string,
-  subfolderName: string
+  subfolderName: string,
+  signal?: AbortSignal
 ): Promise<DriveImageItem[]> {
   const items: DriveImageItem[] = [];
   let pageToken: string | undefined;
@@ -164,7 +165,7 @@ async function listImagesInSingleFolder(
     url.searchParams.set("key", apiKey);
     if (pageToken) url.searchParams.set("pageToken", pageToken);
 
-    const res = await fetch(url.toString());
+    const res = await fetch(url.toString(), signal ? { signal } : undefined);
     if (!res.ok) {
       const text = await res.text();
       throw parseDriveApiError(res.status, text);
@@ -191,7 +192,8 @@ async function listImagesInSingleFolder(
 
 async function listImmediateSubfolders(
   folderId: string,
-  apiKey: string
+  apiKey: string,
+  signal?: AbortSignal
 ): Promise<Array<{ id: string; name: string }>> {
   const url = new URL("https://www.googleapis.com/drive/v3/files");
   url.searchParams.set(
@@ -204,7 +206,7 @@ async function listImmediateSubfolders(
   url.searchParams.set("fields", "files(id,name)");
   url.searchParams.set("key", apiKey);
 
-  const res = await fetch(url.toString());
+  const res = await fetch(url.toString(), signal ? { signal } : undefined);
   if (!res.ok) {
     const text = await res.text();
     throw parseDriveApiError(res.status, text);
@@ -216,16 +218,17 @@ async function listImmediateSubfolders(
 export async function fetchDriveFolderImages(
   folderId: string,
   apiKey: string,
-  includeSubfolders: boolean
+  includeSubfolders: boolean,
+  signal?: AbortSignal
 ): Promise<DriveImageItem[]> {
-  const all = await listImagesInSingleFolder(folderId, apiKey, "");
+  const all = await listImagesInSingleFolder(folderId, apiKey, "", signal);
 
   if (includeSubfolders) {
-    const subfolders = await listImmediateSubfolders(folderId, apiKey);
+    const subfolders = await listImmediateSubfolders(folderId, apiKey, signal);
     const collator = new Intl.Collator("vi", { numeric: true, sensitivity: "base" });
     subfolders.sort((a, b) => collator.compare(a.name, b.name));
     for (const sf of subfolders) {
-      const childImages = await listImagesInSingleFolder(sf.id, apiKey, sf.name);
+      const childImages = await listImagesInSingleFolder(sf.id, apiKey, sf.name, signal);
       all.push(...childImages);
     }
   }
