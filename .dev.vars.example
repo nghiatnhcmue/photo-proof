@@ -1,0 +1,4 @@
+# Copy file này thành .dev.vars khi chạy local (không commit .dev.vars lên Git)
+ADMIN_PASSWORD=admin123
+# GOOGLE_API_KEY=AIzaSy...
+# SESSION_SECRET=chuoi-ngau-nhien-dai-it-nhat-32-ky-tu
