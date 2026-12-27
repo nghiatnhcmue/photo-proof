@@ -57,7 +57,7 @@ export async function getCachedDriveImages(
   opts?: { forceRefresh?: boolean; ttlSeconds?: number; signal?: AbortSignal }
 ): Promise<{ images: DriveImageItem[]; fromCache: boolean }> {
   const cacheKey = buildDriveCacheRequest(folderId, includeSubfolders);
-  const ttlSeconds = opts?.ttlSeconds ?? 45;
+  const ttlSeconds = opts?.ttlSeconds ?? 60;
 
   if (!opts?.forceRefresh) {
     try {
@@ -130,14 +130,43 @@ export function mergeDrivePhotosWithActions(
   driveImages: DriveImageItem[],
   actions: PhotoActionLike[]
 ): MergedPhoto[] {
-  const map = new Map<string, PhotoActionLike>();
-  for (const act of actions) {
-    map.set(act.drive_file_id, act);
+  const len = driveImages.length;
+  const out = new Array<MergedPhoto>(len);
+
+  if (actions.length === 0) {
+    for (let i = 0; i < len; i++) {
+      const img = driveImages[i];
+      out[i] = {
+        id: img.id,
+        drive_file_id: img.id,
+        source_type: "gdrive",
+        custom_url: null,
+        name: img.name,
+        subfolder: img.subfolder,
+        mime_type: img.mimeType,
+        size_bytes: img.sizeBytes,
+        width: img.width,
+        height: img.height,
+        taken_at: img.takenAt,
+        sort_order: i,
+        is_favorite: 0,
+        favorited_at: null,
+        retouch_note: "",
+        note_updated_at: null,
+      };
+    }
+    return out;
   }
 
-  return driveImages.map((img, idx) => {
+  const map = new Map<string, PhotoActionLike>();
+  for (let i = 0; i < actions.length; i++) {
+    map.set(actions[i].drive_file_id, actions[i]);
+  }
+
+  for (let i = 0; i < len; i++) {
+    const img = driveImages[i];
     const act = map.get(img.id);
-    return {
+    out[i] = {
       id: img.id,
       drive_file_id: img.id,
       source_type: "gdrive",
@@ -149,13 +178,14 @@ export function mergeDrivePhotosWithActions(
       width: img.width,
       height: img.height,
       taken_at: img.takenAt,
-      sort_order: idx,
+      sort_order: i,
       is_favorite: act?.is_favorite ?? 0,
       favorited_at: act?.favorited_at ?? null,
       retouch_note: act?.retouch_note ?? "",
       note_updated_at: act?.note_updated_at ?? null,
     };
-  });
+  }
+  return out;
 }
 
 /**

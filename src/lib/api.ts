@@ -26,10 +26,20 @@ export async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!res.ok) {
-    const message =
-      data && typeof data === "object" && "error" in data && typeof (data as { error: unknown }).error === "string"
-        ? (data as { error: string }).error
-        : `Yêu cầu thất bại (${res.status})`;
+    let message = `Yêu cầu thất bại (${res.status})`;
+    if (
+      data &&
+      typeof data === "object" &&
+      "error" in data &&
+      typeof (data as { error: unknown }).error === "string"
+    ) {
+      const rawErr = (data as { error: string }).error;
+      if (/^\s*(<!doctype|<html)/i.test(rawErr)) {
+        message = `Máy chủ tạm bận (mã ${res.status}). Vui lòng thử tải lại trang.`;
+      } else {
+        message = rawErr;
+      }
+    }
     throw new ApiError(message, res.status);
   }
   return data as T;

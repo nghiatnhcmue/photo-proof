@@ -156,11 +156,12 @@ async function listImagesInSingleFolder(
       `'${folderId}' in parents and mimeType contains 'image/' and trashed = false`
     );
     url.searchParams.set("pageSize", "1000");
+    url.searchParams.set("orderBy", "name_natural");
     url.searchParams.set("supportsAllDrives", "true");
     url.searchParams.set("includeItemsFromAllDrives", "true");
     url.searchParams.set(
       "fields",
-      "nextPageToken,files(id,name,mimeType,size,createdTime,imageMediaMetadata(width,height,time))"
+      "nextPageToken,files(id,name,mimeType,size,imageMediaMetadata(width,height))"
     );
     url.searchParams.set("key", apiKey);
     if (pageToken) url.searchParams.set("pageToken", pageToken);
@@ -180,7 +181,7 @@ async function listImagesInSingleFolder(
         sizeBytes: f.size ? parseInt(f.size, 10) || 0 : 0,
         width: f.imageMediaMetadata?.width || 0,
         height: f.imageMediaMetadata?.height || 0,
-        takenAt: f.imageMediaMetadata?.time || f.createdTime || null,
+        takenAt: null,
       });
     }
     pageToken = data.nextPageToken;
@@ -201,6 +202,7 @@ async function listImmediateSubfolders(
     `'${folderId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
   );
   url.searchParams.set("pageSize", "20");
+  url.searchParams.set("orderBy", "name_natural");
   url.searchParams.set("supportsAllDrives", "true");
   url.searchParams.set("includeItemsFromAllDrives", "true");
   url.searchParams.set("fields", "files(id,name)");
@@ -223,33 +225,27 @@ export async function fetchDriveFolderImages(
 ): Promise<DriveImageItem[]> {
   const all = await listImagesInSingleFolder(folderId, apiKey, "", signal);
 
-  if (includeSubfolders) {
-    const subfolders = await listImmediateSubfolders(folderId, apiKey, signal);
-    const collator = new Intl.Collator("vi", { numeric: true, sensitivity: "base" });
-    subfolders.sort((a, b) => collator.compare(a.name, b.name));
-    for (const sf of subfolders) {
-      const childImages = await listImagesInSingleFolder(sf.id, apiKey, sf.name, signal);
-      all.push(...childImages);
-    }
+  // Single folder is already naturally sorted and unique via Drive's `orderBy=name_natural` (0 ms Worker CPU)
+  if (!includeSubfolders) {
+    return all;
   }
 
-  // Deduplicate in case of overlapping IDs
+  const subfolders = await listImmediateSubfolders(folderId, apiKey, signal);
+  for (const sf of subfolders) {
+    const childImages = await listImagesInSingleFolder(sf.id, apiKey, sf.name, signal);
+    all.push(...childImages);
+  }
+
+  // Deduplicate in a single O(N) pass preserving Drive's natural sort order
   const seen = new Set<string>();
   const unique: DriveImageItem[] = [];
-  for (const item of all) {
+  for (let i = 0; i < all.length; i++) {
+    const item = all[i];
     if (!seen.has(item.id)) {
       seen.add(item.id);
       unique.push(item);
     }
   }
-
-  const collator = new Intl.Collator("vi", { numeric: true, sensitivity: "base" });
-  unique.sort((a, b) => {
-    const folderCmp = collator.compare(a.subfolder, b.subfolder);
-    if (folderCmp !== 0) return folderCmp;
-    return collator.compare(a.name, b.name);
-  });
-
   return unique;
 }
 
