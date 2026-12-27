@@ -2,6 +2,8 @@ import { Hono } from "hono";
 import { adminRoutes } from "./routes/admin";
 import { galleryRoutes } from "./routes/gallery";
 
+export { AlbumStateDO } from "./durable/AlbumStateDO";
+
 const app = new Hono<{ Bindings: Env }>();
 
 app.onError((err, c) => {

@@ -115,14 +115,22 @@ export async function getSparsePhotoActions(
   return results;
 }
 
+export interface PhotoActionLike {
+  drive_file_id: string;
+  is_favorite: number;
+  favorited_at: string | null;
+  retouch_note: string;
+  note_updated_at: string | null;
+}
+
 /**
- * Merges live Drive image metadata with sparse client favorites & retouch notes from D1.
+ * Merges live Drive image metadata with sparse client favorites & retouch notes.
  */
 export function mergeDrivePhotosWithActions(
   driveImages: DriveImageItem[],
-  actions: SavedPhotoAction[]
+  actions: PhotoActionLike[]
 ): MergedPhoto[] {
-  const map = new Map<string, SavedPhotoAction>();
+  const map = new Map<string, PhotoActionLike>();
   for (const act of actions) {
     map.set(act.drive_file_id, act);
   }
@@ -168,13 +176,25 @@ export async function syncAlbumSummaryIfChanged(
     return false;
   }
 
-  await db
-    .prepare(
-      `UPDATE albums
-       SET cached_photo_count = ?, cover_drive_file_id = ?, last_synced_at = datetime('now'), updated_at = datetime('now')
-       WHERE id = ?`
-    )
-    .bind(nextCount, nextCover, album.id)
-    .run();
-  return true;
+  try {
+    await db
+      .prepare(
+        `UPDATE albums
+         SET cached_photo_count = ?, cover_drive_file_id = ?, last_synced_at = datetime('now'), updated_at = datetime('now')
+         WHERE id = ?`
+      )
+      .bind(nextCount, nextCover, album.id)
+      .run();
+    return true;
+  } catch (err) {
+    // Non-fatal if D1 daily write quota is temporarily reached
+    console.warn(
+      JSON.stringify({
+        message: "d1 summary update skipped",
+        albumId: album.id,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    return false;
+  }
 }

@@ -30,7 +30,6 @@ import { DEMO_PHOTOS } from "../lib/demo";
 import {
   batchRun,
   getCachedDriveImages,
-  getSparsePhotoActions,
   mergeDrivePhotosWithActions,
   syncAlbumSummaryIfChanged,
 } from "../lib/driveCache";
@@ -284,7 +283,22 @@ adminRoutes.get("/albums", async (c) => {
     }
   >();
 
-  return c.json({ albums: results });
+  const albumsWithDO = await Promise.all(
+    results.map(async (alb) => {
+      const summary = await c.env.ALBUM_STATE.getByName(alb.id).getSummary();
+      return {
+        ...alb,
+        favorite_count: Math.max(alb.favorite_count || 0, summary.favoriteCount),
+        note_count: Math.max(alb.note_count || 0, summary.noteCount),
+        status: summary.status || alb.status,
+        submitted_at: summary.submittedAt || alb.submitted_at,
+        submitted_by: summary.submittedBy || alb.submitted_by,
+        client_message: summary.clientMessage || alb.client_message,
+      };
+    })
+  );
+
+  return c.json({ albums: albumsWithDO });
 });
 
 adminRoutes.post("/albums", async (c) => {
@@ -474,22 +488,58 @@ adminRoutes.get("/albums/:id", async (c) => {
     return c.json({ error: "Không tìm thấy album." }, 404);
   }
 
-  const { results: submissions } = await c.env.DB.prepare(
-    "SELECT * FROM submissions WHERE album_id = ? ORDER BY created_at DESC LIMIT 30"
-  )
-    .bind(id)
-    .all<SubmissionRow>();
+  const stub = c.env.ALBUM_STATE.getByName(id);
+  const [{ results: d1Submissions }, doActions, doSummary, doSubmissions] = await Promise.all([
+    c.env.DB.prepare(
+      "SELECT * FROM submissions WHERE album_id = ? ORDER BY created_at DESC LIMIT 30"
+    )
+      .bind(id)
+      .all<SubmissionRow>(),
+    stub.getAllActions(),
+    stub.getSummary(),
+    stub.getSubmissions(),
+  ]);
+
+  const mergedSubsMap = new Map<string, SubmissionRow>();
+  for (const s of doSubmissions) {
+    mergedSubsMap.set(s.id, { ...s, album_id: id });
+  }
+  for (const s of d1Submissions) {
+    if (!mergedSubsMap.has(s.id)) mergedSubsMap.set(s.id, s);
+  }
+  const submissions = Array.from(mergedSubsMap.values()).sort((a, b) =>
+    b.created_at.localeCompare(a.created_at)
+  );
+
+  const albumOut: AlbumRow = {
+    ...album,
+    status: doSummary.status || album.status,
+    submitted_at: doSummary.submittedAt || album.submitted_at,
+    submitted_by: doSummary.submittedBy || album.submitted_by,
+    client_message: doSummary.clientMessage || album.client_message,
+  };
 
   if (album.drive_folder_id === "DEMO_FOLDER") {
-    const { results: photos } = await c.env.DB.prepare(
+    const { results: d1Photos } = await c.env.DB.prepare(
       "SELECT * FROM photos WHERE album_id = ? ORDER BY sort_order ASC, name ASC"
     )
       .bind(id)
       .all<PhotoRow>();
-    return c.json({ album, photos, submissions });
+    const actionMap = new Map(doActions.map((a) => [a.photo_key, a]));
+    const photos = d1Photos.map((p) => {
+      const act = actionMap.get(p.id);
+      if (!act) return p;
+      return {
+        ...p,
+        is_favorite: act.is_favorite,
+        favorited_at: act.favorited_at,
+        retouch_note: act.retouch_note,
+        note_updated_at: act.note_updated_at,
+      };
+    });
+    return c.json({ album: albumOut, photos, submissions });
   }
 
-  const actions = await getSparsePhotoActions(c.env.DB, id);
   let photos;
   let coverId: string | null = album.cover_drive_file_id || null;
   try {
@@ -499,23 +549,23 @@ adminRoutes.get("/albums/:id", async (c) => {
       Boolean(album.include_subfolders),
       { signal: AbortSignal.timeout(8000) }
     );
-    photos = mergeDrivePhotosWithActions(images, actions);
+    photos = mergeDrivePhotosWithActions(images, doActions);
     if (!coverId && images[0]?.id) coverId = images[0].id;
     c.executionCtx.waitUntil(syncAlbumSummaryIfChanged(c.env.DB, album, images));
   } catch {
     // Graceful fallback: still display saved favorites/notes so admin can inspect/export
-    photos = actions.map((act, idx) => ({
+    photos = doActions.map((act, idx) => ({
       id: act.drive_file_id,
       drive_file_id: act.drive_file_id,
       source_type: "gdrive" as const,
       custom_url: null,
       name: act.name,
       subfolder: act.subfolder,
-      mime_type: "image/jpeg",
-      size_bytes: 0,
-      width: 0,
-      height: 0,
-      taken_at: null,
+      mime_type: act.mime_type || "image/jpeg",
+      size_bytes: act.size_bytes || 0,
+      width: act.width || 0,
+      height: act.height || 0,
+      taken_at: act.taken_at ?? null,
       sort_order: idx,
       is_favorite: act.is_favorite,
       favorited_at: act.favorited_at,
@@ -525,7 +575,7 @@ adminRoutes.get("/albums/:id", async (c) => {
   }
 
   return c.json({
-    album: { ...album, cover_photo_id: coverId },
+    album: { ...albumOut, cover_photo_id: coverId },
     photos,
     submissions,
   });
@@ -698,19 +748,10 @@ adminRoutes.post("/albums/:id/sync", async (c) => {
       Boolean(album.include_subfolders),
       { forceRefresh: true }
     );
-    const hasCurrentCover =
-      Boolean(album.cover_drive_file_id) &&
-      images.some((i) => i.id === album.cover_drive_file_id);
-    const nextCover = hasCurrentCover ? album.cover_drive_file_id : images[0]?.id ?? "";
-
-    // Single D1 write to update summary metadata (0 writes to photos table!)
-    await c.env.DB.prepare(
-      `UPDATE albums
-       SET cached_photo_count = ?, cover_drive_file_id = ?, last_synced_at = datetime('now'), updated_at = datetime('now')
-       WHERE id = ?`
-    )
-      .bind(images.length, nextCover, id)
-      .run();
+    // Best-effort D1 summary update (still succeeds even if D1 writes are paused)
+    c.executionCtx.waitUntil(
+      syncAlbumSummaryIfChanged(c.env.DB, album, images).catch(() => false)
+    );
 
     const prevCount = album.cached_photo_count ?? 0;
     return c.json({
@@ -735,6 +776,7 @@ adminRoutes.delete("/albums/:id", async (c) => {
   if (!existing) {
     return c.json({ error: "Không tìm thấy album." }, 404);
   }
+  await c.env.ALBUM_STATE.getByName(id).clearAll();
   await c.env.DB.batch([
     c.env.DB.prepare("DELETE FROM submissions WHERE album_id = ?").bind(id),
     c.env.DB.prepare("DELETE FROM photos WHERE album_id = ?").bind(id),
@@ -755,6 +797,7 @@ adminRoutes.get("/albums/:id/export", async (c) => {
     return c.json({ error: "Không tìm thấy album." }, 404);
   }
 
+  const stub = c.env.ALBUM_STATE.getByName(id);
   let photos: Array<{
     name: string;
     subfolder: string;
@@ -765,19 +808,46 @@ adminRoutes.get("/albums/:id/export", async (c) => {
     drive_file_id: string;
   }>;
 
-  if (scope === "all" && album.drive_folder_id !== "DEMO_FOLDER") {
-    const [{ images }, actions] = await Promise.all([
+  if (scope === "favorites") {
+    const doFavs = await stub.getFavorites();
+    if (doFavs.length > 0) {
+      photos = doFavs.map((f) => ({
+        name: f.name,
+        subfolder: f.subfolder,
+        is_favorite: f.is_favorite,
+        retouch_note: f.retouch_note,
+        source_type: album.drive_folder_id === "DEMO_FOLDER" ? "demo" : "gdrive",
+        custom_url: null,
+        drive_file_id: f.drive_file_id,
+      }));
+    } else {
+      const res = await c.env.DB.prepare(
+        "SELECT * FROM photos WHERE album_id = ? AND is_favorite = 1 ORDER BY subfolder ASC, name ASC"
+      )
+        .bind(id)
+        .all<PhotoRow>();
+      photos = res.results;
+    }
+  } else if (album.drive_folder_id !== "DEMO_FOLDER") {
+    const [{ images }, doActions] = await Promise.all([
       getCachedDriveImages(c.env, album.drive_folder_id, Boolean(album.include_subfolders)),
-      getSparsePhotoActions(c.env.DB, id),
+      stub.getAllActions(),
     ]);
-    photos = mergeDrivePhotosWithActions(images, actions);
+    photos = mergeDrivePhotosWithActions(images, doActions);
   } else {
-    const query =
-      scope === "all"
-        ? "SELECT * FROM photos WHERE album_id = ? ORDER BY sort_order ASC, name ASC"
-        : "SELECT * FROM photos WHERE album_id = ? AND is_favorite = 1 ORDER BY subfolder ASC, name ASC";
-    const res = await c.env.DB.prepare(query).bind(id).all<PhotoRow>();
-    photos = res.results;
+    const [d1Res, doActions] = await Promise.all([
+      c.env.DB.prepare("SELECT * FROM photos WHERE album_id = ? ORDER BY sort_order ASC, name ASC")
+        .bind(id)
+        .all<PhotoRow>(),
+      stub.getAllActions(),
+    ]);
+    const actMap = new Map(doActions.map((a) => [a.photo_key, a]));
+    photos = d1Res.results.map((p) => {
+      const act = actMap.get(p.id);
+      return act
+        ? { ...p, is_favorite: act.is_favorite, retouch_note: act.retouch_note }
+        : p;
+    });
   }
 
   const filenames = photos.map((p) => p.name);
