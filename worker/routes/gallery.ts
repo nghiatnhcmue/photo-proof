@@ -8,7 +8,12 @@ import {
 } from "../lib/crypto";
 import { buildContentDisposition, streamDriveImage } from "../lib/gdrive";
 import { getSessionSecret, getStudioInfo, resolveGoogleApiKey } from "../lib/settings";
-import { maybeAutoSyncAlbum } from "../lib/sync";
+import {
+  getCachedDriveImages,
+  getSparsePhotoActions,
+  mergeDrivePhotosWithActions,
+  syncAlbumSummaryIfChanged,
+} from "../lib/driveCache";
 import { isAdminAuthenticated } from "./admin";
 
 const PIN_SESSION_TTL = 60 * 60 * 24 * 30; // 30 days
@@ -21,7 +26,10 @@ interface AlbumRow {
   shoot_date: string;
   description: string;
   drive_folder_id: string;
+  include_subfolders: number;
   cover_photo_id: string | null;
+  cover_drive_file_id: string;
+  cached_photo_count: number;
   pin_code: string;
   allow_download: number;
   max_favorites: number | null;
@@ -109,14 +117,38 @@ galleryRoutes.get("/:slug", async (c) => {
   }
 
   const studio = await getStudioInfo(c.env.DB);
-  const coverPhoto = album.cover_photo_id
-    ? await c.env.DB.prepare("SELECT * FROM photos WHERE id = ? AND album_id = ?")
-        .bind(album.cover_photo_id, album.id)
-        .first<PhotoRow>()
-    : null;
+  const isDemo = album.drive_folder_id === "DEMO_FOLDER";
 
   const allowed = await hasAlbumAccess(c.req.raw, c.env, album, asClient);
   if (!allowed) {
+    let lockedCover: {
+      id: string;
+      drive_file_id: string;
+      source_type: string;
+      custom_url: string | null;
+    } | null = null;
+
+    if (isDemo && album.cover_photo_id) {
+      const cp = await c.env.DB.prepare(
+        "SELECT id, drive_file_id, source_type, custom_url FROM photos WHERE id = ? AND album_id = ?"
+      )
+        .bind(album.cover_photo_id, album.id)
+        .first<{
+          id: string;
+          drive_file_id: string;
+          source_type: string;
+          custom_url: string | null;
+        }>();
+      lockedCover = cp ?? null;
+    } else if (!isDemo && album.cover_drive_file_id) {
+      lockedCover = {
+        id: album.cover_drive_file_id,
+        drive_file_id: album.cover_drive_file_id,
+        source_type: "gdrive",
+        custom_url: null,
+      };
+    }
+
     return c.json({
       requiresPin: true,
       studio,
@@ -125,86 +157,159 @@ galleryRoutes.get("/:slug", async (c) => {
         title: album.title,
         client_name: album.client_name,
         shoot_date: album.shoot_date,
-        cover_photo: coverPhoto
-          ? {
-              id: coverPhoto.id,
-              drive_file_id: coverPhoto.drive_file_id,
-              source_type: coverPhoto.source_type,
-              custom_url: coverPhoto.custom_url,
-            }
-          : null,
+        cover_photo: lockedCover,
       },
     });
   }
 
-  const refresh = c.req.query("refresh") === "1";
-  const minIntervalMs = refresh ? 15_000 : 45_000;
-  const syncResult = await maybeAutoSyncAlbum(c.env, album, {
-    minIntervalMs,
-    timeoutMs: 6000,
-  });
+  // DEMO albums stay in D1
+  if (isDemo) {
+    const coverPhoto = album.cover_photo_id
+      ? await c.env.DB.prepare("SELECT * FROM photos WHERE id = ? AND album_id = ?")
+          .bind(album.cover_photo_id, album.id)
+          .first<PhotoRow>()
+      : null;
 
-  let activeAlbum = album;
-  let activeCoverPhoto = coverPhoto;
-  if (syncResult.synced) {
-    const refreshed = await c.env.DB.prepare("SELECT * FROM albums WHERE id = ?")
+    const { results: photos } = await c.env.DB.prepare(
+      "SELECT * FROM photos WHERE album_id = ? ORDER BY sort_order ASC, name ASC"
+    )
       .bind(album.id)
-      .first<AlbumRow>();
-    if (refreshed) {
-      activeAlbum = refreshed;
-      activeCoverPhoto = refreshed.cover_photo_id
-        ? await c.env.DB.prepare("SELECT * FROM photos WHERE id = ? AND album_id = ?")
-            .bind(refreshed.cover_photo_id, refreshed.id)
-            .first<PhotoRow>()
-        : null;
+      .all<PhotoRow>();
+
+    const subfolderSet = new Set<string>();
+    for (const p of photos) {
+      if (p.subfolder) subfolderSet.add(p.subfolder);
     }
+
+    const resolvedCover = coverPhoto || photos[0] || null;
+    return c.json({
+      requiresPin: false,
+      studio,
+      album: {
+        slug: album.slug,
+        title: album.title,
+        client_name: album.client_name,
+        shoot_date: album.shoot_date,
+        description: album.description,
+        allow_download: Boolean(album.allow_download),
+        max_favorites: album.max_favorites,
+        is_locked: Boolean(album.is_locked),
+        status: album.status,
+        submitted_at: album.submitted_at,
+        submitted_by: album.submitted_by,
+        client_message: album.client_message,
+        has_pin: Boolean(album.pin_code),
+        auto_sync: false,
+        last_synced_at: album.last_synced_at,
+        is_demo: true,
+        cover_photo: resolvedCover
+          ? {
+              id: resolvedCover.id,
+              drive_file_id: resolvedCover.drive_file_id,
+              source_type: resolvedCover.source_type,
+              custom_url: resolvedCover.custom_url,
+            }
+          : null,
+      },
+      photos: photos.map(serializePublicPhoto),
+      subfolders: Array.from(subfolderSet),
+      sync: null,
+    });
   }
 
-  const { results: photos } = await c.env.DB.prepare(
-    "SELECT * FROM photos WHERE album_id = ? ORDER BY sort_order ASC, name ASC"
-  )
-    .bind(activeAlbum.id)
-    .all<PhotoRow>();
+  // DRIVE-FIRST: read file list from Edge Cache / Drive API + merge sparse favorites/notes from D1
+  const refresh = c.req.query("refresh") === "1";
+  const ttlSeconds = album.auto_sync && album.status !== "done" ? 45 : 300;
+
+  let images;
+  let fromCache = true;
+  try {
+    const res = await getCachedDriveImages(
+      c.env,
+      album.drive_folder_id,
+      Boolean(album.include_subfolders),
+      {
+        forceRefresh: refresh,
+        ttlSeconds,
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+    images = res.images;
+    fromCache = res.fromCache;
+  } catch (err) {
+    console.warn(
+      JSON.stringify({
+        message: "drive read failed on gallery load",
+        slug: album.slug,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    return c.json(
+      {
+        error:
+          "Tạm thời chưa đọc được thư mục Google Drive. Vui lòng thử lại sau vài giây.",
+      },
+      502
+    );
+  }
+
+  const actions = await getSparsePhotoActions(c.env.DB, album.id);
+  const merged = mergeDrivePhotosWithActions(images, actions);
 
   const subfolderSet = new Set<string>();
-  for (const p of photos) {
+  for (const p of merged) {
     if (p.subfolder) subfolderSet.add(p.subfolder);
   }
 
-  const resolvedCover = activeCoverPhoto || photos[0] || null;
+  const prevCount = album.cached_photo_count ?? 0;
+  const added = Math.max(0, images.length - prevCount);
+  const removed = Math.max(0, prevCount - images.length);
+
+  // Only writes 1 row to D1 if count or fallback cover actually changed (otherwise 0 writes!)
+  if (
+    images.length !== prevCount ||
+    (!album.cover_drive_file_id && images.length > 0)
+  ) {
+    c.executionCtx.waitUntil(syncAlbumSummaryIfChanged(c.env.DB, album, images));
+  }
+
+  const coverDriveId =
+    album.cover_drive_file_id && images.some((i) => i.id === album.cover_drive_file_id)
+      ? album.cover_drive_file_id
+      : images[0]?.id || "";
 
   return c.json({
     requiresPin: false,
     studio,
     album: {
-      slug: activeAlbum.slug,
-      title: activeAlbum.title,
-      client_name: activeAlbum.client_name,
-      shoot_date: activeAlbum.shoot_date,
-      description: activeAlbum.description,
-      allow_download: Boolean(activeAlbum.allow_download),
-      max_favorites: activeAlbum.max_favorites,
-      is_locked: Boolean(activeAlbum.is_locked),
-      status: activeAlbum.status,
-      submitted_at: activeAlbum.submitted_at,
-      submitted_by: activeAlbum.submitted_by,
-      client_message: activeAlbum.client_message,
-      has_pin: Boolean(activeAlbum.pin_code),
-      auto_sync: Boolean(activeAlbum.auto_sync),
-      last_synced_at: activeAlbum.last_synced_at,
-      is_demo: activeAlbum.drive_folder_id === "DEMO_FOLDER",
-      cover_photo: resolvedCover
+      slug: album.slug,
+      title: album.title,
+      client_name: album.client_name,
+      shoot_date: album.shoot_date,
+      description: album.description,
+      allow_download: Boolean(album.allow_download),
+      max_favorites: album.max_favorites,
+      is_locked: Boolean(album.is_locked),
+      status: album.status,
+      submitted_at: album.submitted_at,
+      submitted_by: album.submitted_by,
+      client_message: album.client_message,
+      has_pin: Boolean(album.pin_code),
+      auto_sync: Boolean(album.auto_sync),
+      last_synced_at: album.last_synced_at,
+      is_demo: false,
+      cover_photo: coverDriveId
         ? {
-            id: resolvedCover.id,
-            drive_file_id: resolvedCover.drive_file_id,
-            source_type: resolvedCover.source_type,
-            custom_url: resolvedCover.custom_url,
+            id: coverDriveId,
+            drive_file_id: coverDriveId,
+            source_type: "gdrive",
+            custom_url: null,
           }
         : null,
     },
-    photos: photos.map(serializePublicPhoto),
+    photos: merged,
     subfolders: Array.from(subfolderSet),
-    sync: syncResult.synced ? { added: syncResult.added, removed: syncResult.removed } : null,
+    sync: !fromCache && (added > 0 || removed > 0) ? { added, removed } : null,
   });
 });
 
@@ -258,13 +363,6 @@ galleryRoutes.patch("/:slug/photos/:photoId", async (c) => {
     );
   }
 
-  const photo = await c.env.DB.prepare("SELECT * FROM photos WHERE id = ? AND album_id = ?")
-    .bind(photoId, album.id)
-    .first<PhotoRow>();
-  if (!photo) {
-    return c.json({ error: "Không tìm thấy ảnh." }, 404);
-  }
-
   let body: { is_favorite?: boolean | number; retouch_note?: string };
   try {
     body = await c.req.json();
@@ -272,18 +370,100 @@ galleryRoutes.patch("/:slug/photos/:photoId", async (c) => {
     return c.json({ error: "Dữ liệu không hợp lệ." }, 400);
   }
 
-  let nextFavorite = photo.is_favorite;
-  let nextFavoritedAt = photo.favorited_at;
+  // DEMO album path (existing D1 rows)
+  if (album.drive_folder_id === "DEMO_FOLDER") {
+    const photo = await c.env.DB.prepare("SELECT * FROM photos WHERE id = ? AND album_id = ?")
+      .bind(photoId, album.id)
+      .first<PhotoRow>();
+    if (!photo) {
+      return c.json({ error: "Không tìm thấy ảnh." }, 404);
+    }
+
+    let nextFavorite = photo.is_favorite;
+    let nextFavoritedAt = photo.favorited_at;
+    if (body.is_favorite !== undefined) {
+      const wantsFav = body.is_favorite ? 1 : 0;
+      if (wantsFav === 1 && photo.is_favorite === 0 && album.max_favorites && album.max_favorites > 0) {
+        const countRow = await c.env.DB.prepare(
+          "SELECT COUNT(*) AS cnt FROM photos WHERE album_id = ? AND is_favorite = 1"
+        )
+          .bind(album.id)
+          .first<{ cnt: number }>();
+        if ((countRow?.cnt ?? 0) >= album.max_favorites) {
+          return c.json(
+            {
+              error: `Đã đạt giới hạn tối đa ${album.max_favorites} ảnh trong gói chụp. Bỏ tim ảnh khác để chọn ảnh này.`,
+            },
+            409
+          );
+        }
+      }
+      nextFavorite = wantsFav;
+      nextFavoritedAt = wantsFav === 1 ? new Date().toISOString() : null;
+    }
+
+    let nextNote = photo.retouch_note;
+    let nextNoteUpdatedAt = photo.note_updated_at;
+    if (typeof body.retouch_note === "string") {
+      nextNote = body.retouch_note.trim().slice(0, 600);
+      nextNoteUpdatedAt = new Date().toISOString();
+    }
+
+    await c.env.DB.prepare(
+      `UPDATE photos SET
+         is_favorite = ?, favorited_at = ?, retouch_note = ?, note_updated_at = ?
+       WHERE id = ? AND album_id = ?`
+    )
+      .bind(nextFavorite, nextFavoritedAt, nextNote, nextNoteUpdatedAt, photoId, album.id)
+      .run();
+
+    const [updatedPhoto, favCountRow] = await Promise.all([
+      c.env.DB.prepare("SELECT * FROM photos WHERE id = ?").bind(photoId).first<PhotoRow>(),
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM photos WHERE album_id = ? AND is_favorite = 1")
+        .bind(album.id)
+        .first<{ cnt: number }>(),
+    ]);
+
+    return c.json({
+      photo: updatedPhoto ? serializePublicPhoto(updatedPhoto) : null,
+      favoriteCount: favCountRow?.cnt ?? 0,
+    });
+  }
+
+  // SPARSE D1 path for Google Drive albums (photoId === drive_file_id)
+  const existing = await c.env.DB.prepare(
+    "SELECT * FROM photos WHERE album_id = ? AND (drive_file_id = ? OR id = ?)"
+  )
+    .bind(album.id, photoId, photoId)
+    .first<PhotoRow>();
+
+  const { images } = await getCachedDriveImages(
+    c.env,
+    album.drive_folder_id,
+    Boolean(album.include_subfolders)
+  );
+  const driveMeta = images.find((img) => img.id === photoId || img.id === existing?.drive_file_id);
+  if (!driveMeta && !existing) {
+    return c.json({ error: "Không tìm thấy ảnh trong album." }, 404);
+  }
+
+  const driveFileId = driveMeta?.id ?? existing!.drive_file_id;
+  const prevFav = existing?.is_favorite ?? 0;
+  const prevFavAt = existing?.favorited_at ?? null;
+  const prevNote = existing?.retouch_note ?? "";
+  const prevNoteAt = existing?.note_updated_at ?? null;
+
+  let nextFavorite = prevFav;
+  let nextFavoritedAt = prevFavAt;
   if (body.is_favorite !== undefined) {
     const wantsFav = body.is_favorite ? 1 : 0;
-    if (wantsFav === 1 && photo.is_favorite === 0 && album.max_favorites && album.max_favorites > 0) {
+    if (wantsFav === 1 && prevFav === 0 && album.max_favorites && album.max_favorites > 0) {
       const countRow = await c.env.DB.prepare(
         "SELECT COUNT(*) AS cnt FROM photos WHERE album_id = ? AND is_favorite = 1"
       )
         .bind(album.id)
         .first<{ cnt: number }>();
-      const currentCount = countRow?.cnt ?? 0;
-      if (currentCount >= album.max_favorites) {
+      if ((countRow?.cnt ?? 0) >= album.max_favorites) {
         return c.json(
           {
             error: `Đã đạt giới hạn tối đa ${album.max_favorites} ảnh trong gói chụp. Bỏ tim ảnh khác để chọn ảnh này.`,
@@ -296,30 +476,83 @@ galleryRoutes.patch("/:slug/photos/:photoId", async (c) => {
     nextFavoritedAt = wantsFav === 1 ? new Date().toISOString() : null;
   }
 
-  let nextNote = photo.retouch_note;
-  let nextNoteUpdatedAt = photo.note_updated_at;
+  let nextNote = prevNote;
+  let nextNoteUpdatedAt = prevNoteAt;
   if (typeof body.retouch_note === "string") {
     nextNote = body.retouch_note.trim().slice(0, 600);
-    nextNoteUpdatedAt = new Date().toISOString();
+    nextNoteUpdatedAt = nextNote ? new Date().toISOString() : null;
   }
 
-  await c.env.DB.prepare(
-    `UPDATE photos SET
-       is_favorite = ?, favorited_at = ?, retouch_note = ?, note_updated_at = ?
-     WHERE id = ? AND album_id = ?`
-  )
-    .bind(nextFavorite, nextFavoritedAt, nextNote, nextNoteUpdatedAt, photoId, album.id)
-    .run();
+  if (nextFavorite === 0 && nextNote === "") {
+    if (existing) {
+      await c.env.DB.prepare("DELETE FROM photos WHERE album_id = ? AND drive_file_id = ?")
+        .bind(album.id, driveFileId)
+        .run();
+    }
+  } else {
+    await c.env.DB.prepare(
+      `INSERT INTO photos (
+        id, album_id, drive_file_id, source_type, name, subfolder,
+        mime_type, size_bytes, width, height, taken_at, sort_order,
+        is_favorite, favorited_at, retouch_note, note_updated_at
+      ) VALUES (?, ?, ?, 'gdrive', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+      ON CONFLICT(album_id, drive_file_id) DO UPDATE SET
+        name = excluded.name,
+        subfolder = excluded.subfolder,
+        mime_type = excluded.mime_type,
+        size_bytes = excluded.size_bytes,
+        width = excluded.width,
+        height = excluded.height,
+        taken_at = excluded.taken_at,
+        is_favorite = excluded.is_favorite,
+        favorited_at = excluded.favorited_at,
+        retouch_note = excluded.retouch_note,
+        note_updated_at = excluded.note_updated_at`
+    )
+      .bind(
+        existing?.id || crypto.randomUUID(),
+        album.id,
+        driveFileId,
+        driveMeta?.name ?? existing!.name,
+        driveMeta?.subfolder ?? existing!.subfolder,
+        driveMeta?.mimeType ?? existing!.mime_type,
+        driveMeta?.sizeBytes ?? existing!.size_bytes,
+        driveMeta?.width ?? existing!.width,
+        driveMeta?.height ?? existing!.height,
+        driveMeta?.takenAt ?? existing?.taken_at ?? null,
+        nextFavorite,
+        nextFavoritedAt,
+        nextNote,
+        nextNoteUpdatedAt
+      )
+      .run();
+  }
 
-  const [updatedPhoto, favCountRow] = await Promise.all([
-    c.env.DB.prepare("SELECT * FROM photos WHERE id = ?").bind(photoId).first<PhotoRow>(),
-    c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM photos WHERE album_id = ? AND is_favorite = 1")
-      .bind(album.id)
-      .first<{ cnt: number }>(),
-  ]);
+  const favCountRow = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS cnt FROM photos WHERE album_id = ? AND is_favorite = 1"
+  )
+    .bind(album.id)
+    .first<{ cnt: number }>();
 
   return c.json({
-    photo: updatedPhoto ? serializePublicPhoto(updatedPhoto) : null,
+    photo: {
+      id: driveFileId,
+      drive_file_id: driveFileId,
+      source_type: "gdrive",
+      custom_url: null,
+      name: driveMeta?.name ?? existing!.name,
+      subfolder: driveMeta?.subfolder ?? existing!.subfolder,
+      mime_type: driveMeta?.mimeType ?? existing!.mime_type,
+      size_bytes: driveMeta?.sizeBytes ?? existing!.size_bytes,
+      width: driveMeta?.width ?? existing!.width,
+      height: driveMeta?.height ?? existing!.height,
+      taken_at: driveMeta?.takenAt ?? existing?.taken_at ?? null,
+      sort_order: 0,
+      is_favorite: nextFavorite,
+      favorited_at: nextFavoritedAt,
+      retouch_note: nextNote,
+      note_updated_at: nextNoteUpdatedAt,
+    },
     favoriteCount: favCountRow?.cnt ?? 0,
   });
 });
@@ -347,7 +580,7 @@ galleryRoutes.post("/:slug/submit", async (c) => {
   }
 
   const { results: favPhotos } = await c.env.DB.prepare(
-    "SELECT name, retouch_note FROM photos WHERE album_id = ? AND is_favorite = 1 ORDER BY sort_order ASC, name ASC"
+    "SELECT name, retouch_note FROM photos WHERE album_id = ? AND is_favorite = 1 ORDER BY subfolder ASC, name ASC"
   )
     .bind(album.id)
     .all<{ name: string; retouch_note: string }>();
@@ -415,20 +648,21 @@ galleryRoutes.get("/:slug/photos/:photoId/image", async (c) => {
     return c.json({ error: "Không tìm thấy album." }, 404);
   }
 
-  // Allow unauthenticated fetch strictly for the cover image on the PIN screen
-  const isCover = album.cover_photo_id === photoId;
+  const isDemo = album.drive_folder_id === "DEMO_FOLDER";
+  const isCover = isDemo
+    ? album.cover_photo_id === photoId
+    : album.cover_drive_file_id === photoId;
   if (!isCover && !(await hasAlbumAccess(c.req.raw, c.env, album))) {
     return c.json({ error: "Không có quyền xem ảnh này." }, 401);
   }
 
-  const photo = await c.env.DB.prepare("SELECT * FROM photos WHERE id = ? AND album_id = ?")
-    .bind(photoId, album.id)
-    .first<PhotoRow>();
-  if (!photo) {
-    return c.json({ error: "Không tìm thấy ảnh." }, 404);
-  }
-
-  if (photo.source_type === "demo" && photo.custom_url) {
+  if (isDemo) {
+    const photo = await c.env.DB.prepare("SELECT * FROM photos WHERE id = ? AND album_id = ?")
+      .bind(photoId, album.id)
+      .first<PhotoRow>();
+    if (!photo || !photo.custom_url) {
+      return c.json({ error: "Không tìm thấy ảnh." }, 404);
+    }
     const upstream = await fetch(photo.custom_url);
     if (!upstream.ok || !upstream.body) {
       return c.json({ error: "Không thể tải ảnh mẫu." }, 502);
@@ -442,15 +676,37 @@ galleryRoutes.get("/:slug/photos/:photoId/image", async (c) => {
     });
   }
 
+  let filename = `${photoId}.jpg`;
+  let mimeType = "image/jpeg";
+  let driveId = photoId;
+  if (!isCover) {
+    const { images } = await getCachedDriveImages(
+      c.env,
+      album.drive_folder_id,
+      Boolean(album.include_subfolders)
+    );
+    const meta = images.find((i) => i.id === photoId);
+    if (meta) {
+      driveId = meta.id;
+      filename = meta.name;
+      mimeType = meta.mimeType;
+    } else {
+      const sparse = await c.env.DB.prepare(
+        "SELECT drive_file_id, name, mime_type FROM photos WHERE album_id = ? AND (drive_file_id = ? OR id = ?)"
+      )
+        .bind(album.id, photoId, photoId)
+        .first<{ drive_file_id: string; name: string; mime_type: string }>();
+      if (!sparse) {
+        return c.json({ error: "Không tìm thấy ảnh." }, 404);
+      }
+      driveId = sparse.drive_file_id;
+      filename = sparse.name;
+      mimeType = sparse.mime_type;
+    }
+  }
+
   const { key: apiKey } = await resolveGoogleApiKey(c.env, c.env.DB);
-  return streamDriveImage(
-    photo.drive_file_id,
-    apiKey,
-    size,
-    photo.name,
-    photo.mime_type,
-    false
-  );
+  return streamDriveImage(driveId, apiKey, size, filename, mimeType, false);
 });
 
 galleryRoutes.get("/:slug/photos/:photoId/download", async (c) => {
@@ -470,14 +726,13 @@ galleryRoutes.get("/:slug/photos/:photoId/download", async (c) => {
     return c.json({ error: "Nhiếp ảnh gia đã tắt quyền tải ảnh cho album này." }, 403);
   }
 
-  const photo = await c.env.DB.prepare("SELECT * FROM photos WHERE id = ? AND album_id = ?")
-    .bind(photoId, album.id)
-    .first<PhotoRow>();
-  if (!photo) {
-    return c.json({ error: "Không tìm thấy ảnh." }, 404);
-  }
-
-  if (photo.source_type === "demo" && photo.custom_url) {
+  if (album.drive_folder_id === "DEMO_FOLDER") {
+    const photo = await c.env.DB.prepare("SELECT * FROM photos WHERE id = ? AND album_id = ?")
+      .bind(photoId, album.id)
+      .first<PhotoRow>();
+    if (!photo || !photo.custom_url) {
+      return c.json({ error: "Không tìm thấy ảnh." }, 404);
+    }
     const upstream = await fetch(photo.custom_url);
     if (!upstream.ok || !upstream.body) {
       return c.json({ error: "Không thể tải ảnh mẫu." }, 502);
@@ -491,13 +746,30 @@ galleryRoutes.get("/:slug/photos/:photoId/download", async (c) => {
     return new Response(upstream.body, { status: 200, headers });
   }
 
-  const { key: apiKey } = await resolveGoogleApiKey(c.env, c.env.DB);
-  return streamDriveImage(
-    photo.drive_file_id,
-    apiKey,
-    "original",
-    photo.name,
-    photo.mime_type,
-    true
+  const { images } = await getCachedDriveImages(
+    c.env,
+    album.drive_folder_id,
+    Boolean(album.include_subfolders)
   );
+  const meta = images.find((i) => i.id === photoId);
+  let driveId = meta?.id ?? "";
+  let filename = meta?.name ?? "";
+  let mimeType = meta?.mimeType ?? "image/jpeg";
+
+  if (!meta) {
+    const sparse = await c.env.DB.prepare(
+      "SELECT drive_file_id, name, mime_type FROM photos WHERE album_id = ? AND (drive_file_id = ? OR id = ?)"
+    )
+      .bind(album.id, photoId, photoId)
+      .first<{ drive_file_id: string; name: string; mime_type: string }>();
+    if (!sparse) {
+      return c.json({ error: "Không tìm thấy ảnh." }, 404);
+    }
+    driveId = sparse.drive_file_id;
+    filename = sparse.name;
+    mimeType = sparse.mime_type;
+  }
+
+  const { key: apiKey } = await resolveGoogleApiKey(c.env, c.env.DB);
+  return streamDriveImage(driveId, apiKey, "original", filename, mimeType, true);
 });

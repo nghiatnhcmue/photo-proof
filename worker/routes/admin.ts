@@ -24,11 +24,16 @@ import {
   buildContentDisposition,
   DriveError,
   extractDriveFolderId,
-  fetchDriveFolderImages,
   fetchDriveFolderMeta,
 } from "../lib/gdrive";
 import { DEMO_PHOTOS } from "../lib/demo";
-import { batchRun, syncAlbumFromDrive } from "../lib/sync";
+import {
+  batchRun,
+  getCachedDriveImages,
+  getSparsePhotoActions,
+  mergeDrivePhotosWithActions,
+  syncAlbumSummaryIfChanged,
+} from "../lib/driveCache";
 
 export const ADMIN_COOKIE_NAME = "pp_admin";
 const ADMIN_SESSION_TTL = 60 * 60 * 24 * 7; // 7 days
@@ -45,6 +50,8 @@ interface AlbumRow {
   include_subfolders: number;
   auto_sync: number;
   cover_photo_id: string | null;
+  cover_drive_file_id: string;
+  cached_photo_count: number;
   pin_code: string;
   allow_download: number;
   max_favorites: number | null;
@@ -241,13 +248,28 @@ adminRoutes.get("/albums", async (c) => {
   const { results } = await c.env.DB.prepare(
     `SELECT
        a.*,
-       (SELECT COUNT(*) FROM photos p WHERE p.album_id = a.id) AS photo_count,
+       CASE
+         WHEN a.drive_folder_id = 'DEMO_FOLDER' THEN (SELECT COUNT(*) FROM photos p WHERE p.album_id = a.id)
+         ELSE a.cached_photo_count
+       END AS photo_count,
        (SELECT COUNT(*) FROM photos p WHERE p.album_id = a.id AND p.is_favorite = 1) AS favorite_count,
        (SELECT COUNT(*) FROM photos p WHERE p.album_id = a.id AND trim(p.retouch_note) != '') AS note_count,
-       (SELECT p.id FROM photos p WHERE p.id = a.cover_photo_id LIMIT 1) AS resolved_cover_id,
-       (SELECT p.drive_file_id FROM photos p WHERE p.id = a.cover_photo_id LIMIT 1) AS cover_drive_file_id,
-       (SELECT p.source_type FROM photos p WHERE p.id = a.cover_photo_id LIMIT 1) AS cover_source_type,
-       (SELECT p.custom_url FROM photos p WHERE p.id = a.cover_photo_id LIMIT 1) AS cover_custom_url
+       CASE
+         WHEN a.drive_folder_id = 'DEMO_FOLDER' THEN (SELECT p.id FROM photos p WHERE p.id = a.cover_photo_id LIMIT 1)
+         ELSE NULLIF(a.cover_drive_file_id, '')
+       END AS resolved_cover_id,
+       CASE
+         WHEN a.drive_folder_id = 'DEMO_FOLDER' THEN (SELECT p.drive_file_id FROM photos p WHERE p.id = a.cover_photo_id LIMIT 1)
+         ELSE NULLIF(a.cover_drive_file_id, '')
+       END AS cover_drive_file_id,
+       CASE
+         WHEN a.drive_folder_id = 'DEMO_FOLDER' THEN 'demo'
+         ELSE 'gdrive'
+       END AS cover_source_type,
+       CASE
+         WHEN a.drive_folder_id = 'DEMO_FOLDER' THEN (SELECT p.custom_url FROM photos p WHERE p.id = a.cover_photo_id LIMIT 1)
+         ELSE NULL
+       END AS cover_custom_url
      FROM albums a
      ORDER BY a.created_at DESC`
   ).all<
@@ -311,9 +333,10 @@ adminRoutes.post("/albums", async (c) => {
       c.env.DB.prepare(
         `INSERT INTO albums (
           id, slug, title, client_name, shoot_date, description,
-          drive_folder_id, drive_folder_url, include_subfolders, auto_sync, cover_photo_id,
+          drive_folder_id, drive_folder_url, include_subfolders, auto_sync,
+          cover_photo_id, cover_drive_file_id, cached_photo_count,
           pin_code, allow_download, max_favorites, status, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', datetime('now'))`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', datetime('now'))`
       ).bind(
         albumId,
         slug,
@@ -326,6 +349,8 @@ adminRoutes.post("/albums", async (c) => {
         1,
         0,
         firstPhotoId,
+        DEMO_PHOTOS[0].driveFileId,
+        DEMO_PHOTOS.length,
         pinCode,
         allowDownload,
         maxFavorites
@@ -377,7 +402,9 @@ adminRoutes.post("/albums", async (c) => {
 
   try {
     const meta = await fetchDriveFolderMeta(folderId, apiKey);
-    const images = await fetchDriveFolderImages(folderId, apiKey, Boolean(includeSubfolders));
+    const { images } = await getCachedDriveImages(c.env, folderId, Boolean(includeSubfolders), {
+      forceRefresh: true,
+    });
 
     const title = body.title?.trim() || meta.name || "Album mới";
     const clientName = body.clientName?.trim() || "";
@@ -385,17 +412,19 @@ adminRoutes.post("/albums", async (c) => {
     const description = body.description?.trim() || "";
     const baseSlug = slugifyVietnamese(title) || "album";
     const slug = `${baseSlug}-${randomHex(2)}`;
-    const firstPhotoId = images.length > 0 ? crypto.randomUUID() : null;
+    const firstDriveId = images[0]?.id ?? "";
     const normalizedUrl = `https://drive.google.com/drive/folders/${folderId}`;
 
-    const stmts: D1PreparedStatement[] = [
-      c.env.DB.prepare(
-        `INSERT INTO albums (
-          id, slug, title, client_name, shoot_date, description,
-          drive_folder_id, drive_folder_url, include_subfolders, auto_sync, cover_photo_id,
-          pin_code, allow_download, max_favorites, status, last_synced_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', datetime('now'))`
-      ).bind(
+    // Drive-First: insert ONLY 1 row into albums (0 rows into photos!)
+    await c.env.DB.prepare(
+      `INSERT INTO albums (
+        id, slug, title, client_name, shoot_date, description,
+        drive_folder_id, drive_folder_url, include_subfolders, auto_sync,
+        cover_photo_id, cover_drive_file_id, cached_photo_count,
+        pin_code, allow_download, max_favorites, status, last_synced_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', datetime('now'))`
+    )
+      .bind(
         albumId,
         slug,
         title,
@@ -406,41 +435,18 @@ adminRoutes.post("/albums", async (c) => {
         normalizedUrl,
         includeSubfolders,
         autoSync,
-        firstPhotoId,
+        firstDriveId || null,
+        firstDriveId,
+        images.length,
         pinCode,
         allowDownload,
         maxFavorites
-      ),
-    ];
+      )
+      .run();
 
-    images.forEach((img, idx) => {
-      const pid = idx === 0 && firstPhotoId ? firstPhotoId : crypto.randomUUID();
-      stmts.push(
-        c.env.DB.prepare(
-          `INSERT INTO photos (
-            id, album_id, drive_file_id, source_type, name, subfolder,
-            mime_type, size_bytes, width, height, taken_at, sort_order
-          ) VALUES (?, ?, ?, 'gdrive', ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          pid,
-          albumId,
-          img.id,
-          img.name,
-          img.subfolder,
-          img.mimeType,
-          img.sizeBytes,
-          img.width,
-          img.height,
-          img.takenAt,
-          idx
-        )
-      );
-    });
-
-    await batchRun(c.env.DB, stmts);
     console.log(
       JSON.stringify({
-        message: "album imported from gdrive",
+        message: "drive-first album created",
         albumId,
         folderId,
         photoCount: images.length,
@@ -468,18 +474,61 @@ adminRoutes.get("/albums/:id", async (c) => {
     return c.json({ error: "Không tìm thấy album." }, 404);
   }
 
-  const [{ results: photos }, { results: submissions }] = await Promise.all([
-    c.env.DB.prepare("SELECT * FROM photos WHERE album_id = ? ORDER BY sort_order ASC, name ASC")
-      .bind(id)
-      .all<PhotoRow>(),
-    c.env.DB.prepare(
-      "SELECT * FROM submissions WHERE album_id = ? ORDER BY created_at DESC LIMIT 30"
+  const { results: submissions } = await c.env.DB.prepare(
+    "SELECT * FROM submissions WHERE album_id = ? ORDER BY created_at DESC LIMIT 30"
+  )
+    .bind(id)
+    .all<SubmissionRow>();
+
+  if (album.drive_folder_id === "DEMO_FOLDER") {
+    const { results: photos } = await c.env.DB.prepare(
+      "SELECT * FROM photos WHERE album_id = ? ORDER BY sort_order ASC, name ASC"
     )
       .bind(id)
-      .all<SubmissionRow>(),
-  ]);
+      .all<PhotoRow>();
+    return c.json({ album, photos, submissions });
+  }
 
-  return c.json({ album, photos, submissions });
+  const actions = await getSparsePhotoActions(c.env.DB, id);
+  let photos;
+  let coverId: string | null = album.cover_drive_file_id || null;
+  try {
+    const { images } = await getCachedDriveImages(
+      c.env,
+      album.drive_folder_id,
+      Boolean(album.include_subfolders),
+      { signal: AbortSignal.timeout(8000) }
+    );
+    photos = mergeDrivePhotosWithActions(images, actions);
+    if (!coverId && images[0]?.id) coverId = images[0].id;
+    c.executionCtx.waitUntil(syncAlbumSummaryIfChanged(c.env.DB, album, images));
+  } catch {
+    // Graceful fallback: still display saved favorites/notes so admin can inspect/export
+    photos = actions.map((act, idx) => ({
+      id: act.drive_file_id,
+      drive_file_id: act.drive_file_id,
+      source_type: "gdrive" as const,
+      custom_url: null,
+      name: act.name,
+      subfolder: act.subfolder,
+      mime_type: "image/jpeg",
+      size_bytes: 0,
+      width: 0,
+      height: 0,
+      taken_at: null,
+      sort_order: idx,
+      is_favorite: act.is_favorite,
+      favorited_at: act.favorited_at,
+      retouch_note: act.retouch_note,
+      note_updated_at: act.note_updated_at,
+    }));
+  }
+
+  return c.json({
+    album: { ...album, cover_photo_id: coverId },
+    photos,
+    submissions,
+  });
 });
 
 adminRoutes.patch("/albums/:id", async (c) => {
@@ -538,6 +587,9 @@ adminRoutes.patch("/albums/:id", async (c) => {
 
   let nextDriveFolderId = existing.drive_folder_id;
   let nextDriveFolderUrl = existing.drive_folder_url;
+  let nextCoverDriveFileId = existing.cover_drive_file_id;
+  let nextCachedPhotoCount = existing.cached_photo_count;
+  let folderChanged = false;
   if (
     typeof body.drive_folder_url === "string" &&
     existing.drive_folder_id !== "DEMO_FOLDER" &&
@@ -555,6 +607,9 @@ adminRoutes.patch("/albums/:id", async (c) => {
     }
     nextDriveFolderId = newFolderId;
     nextDriveFolderUrl = `https://drive.google.com/drive/folders/${newFolderId}`;
+    nextCoverDriveFileId = "";
+    nextCachedPhotoCount = 0;
+    folderChanged = true;
   }
   const nextMaxFavorites =
     body.max_favorites !== undefined
@@ -567,19 +622,24 @@ adminRoutes.patch("/albums/:id", async (c) => {
       ? body.status
       : existing.status;
 
-  let nextCoverPhotoId = existing.cover_photo_id;
+  let nextCoverPhotoId = folderChanged ? null : existing.cover_photo_id;
   if (body.cover_photo_id !== undefined) {
     if (body.cover_photo_id === null || body.cover_photo_id === "") {
       nextCoverPhotoId = null;
-    } else {
+      nextCoverDriveFileId = "";
+    } else if (existing.drive_folder_id === "DEMO_FOLDER") {
       const checkPhoto = await c.env.DB.prepare(
-        "SELECT id FROM photos WHERE id = ? AND album_id = ?"
+        "SELECT id, drive_file_id FROM photos WHERE id = ? AND album_id = ?"
       )
         .bind(body.cover_photo_id, id)
-        .first<{ id: string }>();
+        .first<{ id: string; drive_file_id: string }>();
       if (checkPhoto) {
         nextCoverPhotoId = checkPhoto.id;
+        nextCoverDriveFileId = checkPhoto.drive_file_id;
       }
+    } else {
+      nextCoverPhotoId = body.cover_photo_id;
+      nextCoverDriveFileId = body.cover_photo_id;
     }
   }
 
@@ -587,7 +647,8 @@ adminRoutes.patch("/albums/:id", async (c) => {
     `UPDATE albums SET
        title = ?, client_name = ?, shoot_date = ?, description = ?,
        pin_code = ?, allow_download = ?, max_favorites = ?, is_locked = ?,
-       status = ?, cover_photo_id = ?, include_subfolders = ?, auto_sync = ?,
+       status = ?, cover_photo_id = ?, cover_drive_file_id = ?, cached_photo_count = ?,
+       include_subfolders = ?, auto_sync = ?,
        drive_folder_id = ?, drive_folder_url = ?, updated_at = datetime('now')
      WHERE id = ?`
   )
@@ -602,6 +663,8 @@ adminRoutes.patch("/albums/:id", async (c) => {
       nextIsLocked,
       nextStatus,
       nextCoverPhotoId,
+      nextCoverDriveFileId,
+      nextCachedPhotoCount,
       nextIncludeSubfolders,
       nextAutoSync,
       nextDriveFolderId,
@@ -618,9 +681,9 @@ adminRoutes.patch("/albums/:id", async (c) => {
 
 adminRoutes.post("/albums/:id/sync", async (c) => {
   const id = c.req.param("id");
-  const album = await c.env.DB.prepare("SELECT id, drive_folder_id FROM albums WHERE id = ?")
+  const album = await c.env.DB.prepare("SELECT * FROM albums WHERE id = ?")
     .bind(id)
-    .first<{ id: string; drive_folder_id: string }>();
+    .first<AlbumRow>();
   if (!album) {
     return c.json({ error: "Không tìm thấy album." }, 404);
   }
@@ -629,18 +692,32 @@ adminRoutes.post("/albums/:id/sync", async (c) => {
   }
 
   try {
-    const res = await syncAlbumFromDrive(c.env, id);
-    if (!res.synced && res.skippedReason === "no_api_key") {
-      return c.json(
-        { error: "Chưa cấu hình Google API Key. Vui lòng vào Cài đặt để thêm key." },
-        400
-      );
-    }
+    const { images } = await getCachedDriveImages(
+      c.env,
+      album.drive_folder_id,
+      Boolean(album.include_subfolders),
+      { forceRefresh: true }
+    );
+    const hasCurrentCover =
+      Boolean(album.cover_drive_file_id) &&
+      images.some((i) => i.id === album.cover_drive_file_id);
+    const nextCover = hasCurrentCover ? album.cover_drive_file_id : images[0]?.id ?? "";
+
+    // Single D1 write to update summary metadata (0 writes to photos table!)
+    await c.env.DB.prepare(
+      `UPDATE albums
+       SET cached_photo_count = ?, cover_drive_file_id = ?, last_synced_at = datetime('now'), updated_at = datetime('now')
+       WHERE id = ?`
+    )
+      .bind(images.length, nextCover, id)
+      .run();
+
+    const prevCount = album.cached_photo_count ?? 0;
     return c.json({
-      added: res.added,
-      updated: res.updated,
-      removed: res.removed,
-      total: res.total,
+      added: Math.max(0, images.length - prevCount),
+      updated: 0,
+      removed: Math.max(0, prevCount - images.length),
+      total: images.length,
     });
   } catch (err) {
     if (err instanceof DriveError) {
@@ -678,11 +755,30 @@ adminRoutes.get("/albums/:id/export", async (c) => {
     return c.json({ error: "Không tìm thấy album." }, 404);
   }
 
-  const query =
-    scope === "all"
-      ? "SELECT * FROM photos WHERE album_id = ? ORDER BY sort_order ASC, name ASC"
-      : "SELECT * FROM photos WHERE album_id = ? AND is_favorite = 1 ORDER BY sort_order ASC, name ASC";
-  const { results: photos } = await c.env.DB.prepare(query).bind(id).all<PhotoRow>();
+  let photos: Array<{
+    name: string;
+    subfolder: string;
+    is_favorite: number;
+    retouch_note: string;
+    source_type: string;
+    custom_url: string | null;
+    drive_file_id: string;
+  }>;
+
+  if (scope === "all" && album.drive_folder_id !== "DEMO_FOLDER") {
+    const [{ images }, actions] = await Promise.all([
+      getCachedDriveImages(c.env, album.drive_folder_id, Boolean(album.include_subfolders)),
+      getSparsePhotoActions(c.env.DB, id),
+    ]);
+    photos = mergeDrivePhotosWithActions(images, actions);
+  } else {
+    const query =
+      scope === "all"
+        ? "SELECT * FROM photos WHERE album_id = ? ORDER BY sort_order ASC, name ASC"
+        : "SELECT * FROM photos WHERE album_id = ? AND is_favorite = 1 ORDER BY subfolder ASC, name ASC";
+    const res = await c.env.DB.prepare(query).bind(id).all<PhotoRow>();
+    photos = res.results;
+  }
 
   const filenames = photos.map((p) => p.name);
   const withoutExtList = photos.map((p) => stripExtension(p.name));

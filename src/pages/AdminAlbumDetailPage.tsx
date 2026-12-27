@@ -860,8 +860,8 @@ export function AdminAlbumDetailPage() {
                         className="w-4 h-4 rounded accent-zinc-900"
                       />
                       <span>
-                        Tự động đồng bộ ảnh mới từ Google Drive (cron 10 phút + tự kiểm tra khi
-                        khách mở link)
+                        Tự động đồng bộ ảnh mới từ Google Drive (đọc trực tiếp qua Edge Cache 45
+                        giây — không tốn lượt ghi D1)
                       </span>
                     </label>
                   </>
